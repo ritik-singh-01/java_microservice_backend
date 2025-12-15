@@ -1,0 +1,49 @@
+---
+# Main playbook to setup complete infrastructure
+# Run: ansible-playbook -i inventory/hosts.yml playbooks/site.yml
+
+- name: Setup Complete Infrastructure for Designation Service
+  hosts: all
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Display deployment information
+      debug:
+        msg:
+          - "========================================="
+          - "Designation Service - Production Setup"
+          - "========================================="
+          - "Setting up: {{ inventory_hostname }}"
+          - "Role: {{ server_role }}"
+          - "IP: {{ ansible_host }}"
+
+- name: Setup Jenkins Server
+  import_playbook: setup-jenkins.yml
+
+- name: Setup Monitoring Server
+  import_playbook: setup-monitoring.yml
+
+- name: Setup Application Server
+  import_playbook: setup-application.yml
+
+- name: Final Configuration
+  hosts: all
+  become: yes
+  tasks:
+    - name: Display completion message
+      debug:
+        msg:
+          - "========================================="
+          - "Infrastructure Setup Complete!"
+          - "========================================="
+          - ""
+          - "Jenkins URL: http://{{ hostvars['jenkins-server']['ansible_host'] }}:8080"
+          - "Grafana URL: http://{{ hostvars['monitoring-server']['ansible_host'] }}:3000"
+          - "Prometheus URL: http://{{ hostvars['monitoring-server']['ansible_host'] }}:9090"
+          - "Application URL: http://{{ hostvars['app-server']['ansible_host'] }}:6003"
+          - ""
+          - "Next Steps:"
+          - "1. Configure Jenkins pipeline"
+          - "2. Import Grafana dashboards"
+          - "3. Trigger deployment from Jenkins"

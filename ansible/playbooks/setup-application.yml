@@ -1,0 +1,289 @@
+---
+# Application Server Setup Playbook
+# Installs Docker, Docker Compose, and Node Exporter
+
+- name: Setup Application Server
+  hosts: application
+  become: yes
+  gather_facts: yes
+
+  vars:
+    node_exporter_version: "1.7.0"
+
+  tasks:
+    - name: Display application server information
+      debug:
+        msg:
+          - "Setting up Application Server"
+          - "Host: {{ inventory_hostname }}"
+          - "IP: {{ ansible_host }}"
+
+    - name: Update system packages
+      yum:
+        name: '*'
+        state: latest
+        update_cache: yes
+      when: ansible_os_family == "RedHat"
+
+    - name: Install required packages
+      yum:
+        name:
+          - git
+          - wget
+          - curl
+          - htop
+          - ncdu
+          - docker
+        state: present
+
+    - name: Start and enable Docker
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add ec2-user to docker group
+      user:
+        name: ec2-user
+        groups: docker
+        append: yes
+
+    - name: Install Docker Compose
+      get_url:
+        url: "https://github.com/docker/compose/releases/download/{{ docker_compose_version }}/docker-compose-Linux-x86_64"
+        dest: /usr/local/bin/docker-compose
+        mode: '0755'
+
+    - name: Create symlink for docker-compose
+      file:
+        src: /usr/local/bin/docker-compose
+        dest: /usr/bin/docker-compose
+        state: link
+
+    - name: Configure swap space (2GB)
+      block:
+        - name: Check if swap exists
+          stat:
+            path: /swapfile
+          register: swap_file
+
+        - name: Create swap file
+          command: dd if=/dev/zero of=/swapfile bs=1M count=2048
+          when: not swap_file.stat.exists
+
+        - name: Set swap file permissions
+          file:
+            path: /swapfile
+            mode: '0600'
+          when: not swap_file.stat.exists
+
+        - name: Make swap
+          command: mkswap /swapfile
+          when: not swap_file.stat.exists
+
+        - name: Enable swap
+          command: swapon /swapfile
+          when: not swap_file.stat.exists
+
+        - name: Add swap to fstab
+          lineinfile:
+            path: /etc/fstab
+            line: '/swapfile none swap sw 0 0'
+            state: present
+          when: not swap_file.stat.exists
+
+    - name: Optimize system settings
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: yes
+      loop:
+        - { name: 'vm.swappiness', value: '10' }
+        - { name: 'vm.vfs_cache_pressure', value: '50' }
+
+    - name: Create application directory
+      file:
+        path: "{{ app_workspace }}"
+        state: directory
+        owner: ec2-user
+        group: ec2-user
+        mode: '0755'
+
+    - name: Clone repositories
+      git:
+        repo: "{{ item.repo }}"
+        dest: "{{ app_workspace }}/{{ item.name }}"
+        version: main
+        force: yes
+      loop:
+        - { name: 'common-data-mongo', repo: '{{ common_data_repo }}' }
+        - { name: 'common-util-mongo', repo: '{{ common_util_repo }}' }
+        - { name: 'UserManagement', repo: '{{ user_mgmt_repo }}' }
+      become_user: ec2-user
+
+    - name: Create .env file
+      copy:
+        dest: "{{ app_workspace }}/UserManagement/designation-service-mongo/.env"
+        owner: ec2-user
+        group: ec2-user
+        content: |
+          # MongoDB Configuration
+          MONGO_ROOT_USERNAME={{ mongodb_root_username }}
+          MONGO_ROOT_PASSWORD={{ mongodb_root_password }}
+
+          # Application Port
+          SM_APP_PORT=6003
+
+          # Kafka Configuration
+          BOOTSTRAP_SERVER=kafka:29092
+
+          # Default Tenant
+          DEFAULT_TENANT=default
+          DEFAULT_TENANT_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/defaultdb?authSource=admin
+          DEFAULT_TENANT_DB=defaultdb
+
+          # Dayco Tenant
+          DAYCO_TENANT=dayco
+          DAYCO_TENANT_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/daycodb?authSource=admin
+          DAYCO_TENANT_DB=daycodb
+
+          # Medharva Tenant
+          MEDHARVA_TENANT=medharva
+          MEDHARVA_TENANT_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/medharvadb?authSource=admin
+          MEDHARVA_TENANT_DB=medharvadb
+
+          # MMU Tenant
+          MMU_TENANT=mmu
+          MMU_TENANT_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/mmudb?authSource=admin
+          MMU_TENANT_DB=mmudb
+
+          # Investment Tenant
+          INVESTMENT_TENANT=investment
+          INVESTMENT_TENANT_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/investmentdb?authSource=admin
+          INVESTMENT_TENANT_DB=investmentdb
+
+          # Jaina Tenant
+          JAINA_TENANT=jaina
+          JAINA_TENANT_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/jainadb?authSource=admin
+          JAINA_TENANT_DB=jainadb
+
+          # Additional Tenants
+          TENANT_1=tenant1
+          TENANT_1_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/tenant1db?authSource=admin
+          TENANT_1_DB=tenant1db
+
+          TENANT_2=tenant2
+          TENANT_2_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/tenant2db?authSource=admin
+          TENANT_2_DB=tenant2db
+
+          TENANT_3=tenant3
+          TENANT_3_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/tenant3db?authSource=admin
+          TENANT_3_DB=tenant3db
+
+          TENANT_4=tenant4
+          TENANT_4_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/tenant4db?authSource=admin
+          TENANT_4_DB=tenant4db
+
+          TENANT_5=tenant5
+          TENANT_5_URI=mongodb://{{ mongodb_root_username }}:{{ mongodb_root_password }}@mongodb:27017/tenant5db?authSource=admin
+          TENANT_5_DB=tenant5db
+
+    # ========================================
+    # Install Node Exporter
+    # ========================================
+    - name: Create node_exporter user
+      user:
+        name: node_exporter
+        shell: /bin/false
+        system: yes
+        create_home: no
+
+    - name: Download Node Exporter
+      get_url:
+        url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz"
+        dest: /tmp/node_exporter.tar.gz
+
+    - name: Extract Node Exporter
+      unarchive:
+        src: /tmp/node_exporter.tar.gz
+        dest: /tmp
+        remote_src: yes
+
+    - name: Copy Node Exporter binary
+      copy:
+        src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Create Node Exporter systemd service
+      copy:
+        dest: /etc/systemd/system/node_exporter.service
+        content: |
+          [Unit]
+          Description=Node Exporter
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=node_exporter
+          Group=node_exporter
+          Type=simple
+          ExecStart=/usr/local/bin/node_exporter
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Start and enable Node Exporter
+      systemd:
+        name: node_exporter
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    # ========================================
+    # Configure Firewall (if firewalld is running)
+    # ========================================
+    - name: Check if firewalld is running
+      systemd:
+        name: firewalld
+      register: firewalld_status
+      ignore_errors: yes
+
+    - name: Open firewall ports
+      firewalld:
+        port: "{{ item }}"
+        permanent: yes
+        state: enabled
+        immediate: yes
+      loop:
+        - 6003/tcp  # Application
+        - 5000/tcp  # JMX Metrics
+        - 9100/tcp  # Node Exporter
+      when: firewalld_status.status.ActiveState == "active"
+      ignore_errors: yes
+
+    - name: Display application server information
+      debug:
+        msg:
+          - "========================================="
+          - "Application Server Setup Complete!"
+          - "========================================="
+          - "Server ready for deployment"
+          - ""
+          - "Application directory: {{ app_workspace }}"
+          - "Repositories cloned:"
+          - "  - common-data-mongo"
+          - "  - common-util-mongo"
+          - "  - UserManagement"
+          - ""
+          - "Services will be available at:"
+          - "  Application: http://{{ ansible_host }}:6003"
+          - "  JMX Metrics: http://{{ ansible_host }}:5000"
+          - "  Node Metrics: http://{{ ansible_host }}:9100"
+          - ""
+          - "Next steps:"
+          - "1. Trigger Jenkins deployment pipeline"
+          - "2. Monitor deployment in Jenkins"
+          - "3. Verify health at http://{{ ansible_host }}:6003/actuator/health"

@@ -1,0 +1,197 @@
+---
+# Jenkins Server Setup Playbook
+# Installs Jenkins, Docker, Trivy, and required tools
+
+- name: Setup Jenkins Server
+  hosts: jenkins
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Display Jenkins server information
+      debug:
+        msg:
+          - "Setting up Jenkins Server"
+          - "Host: {{ inventory_hostname }}"
+          - "IP: {{ ansible_host }}"
+
+    - name: Update system packages
+      yum:
+        name: '*'
+        state: latest
+        update_cache: yes
+      when: ansible_os_family == "RedHat"
+
+    - name: Install required packages
+      yum:
+        name:
+          - git
+          - wget
+          - curl
+          - java-11-openjdk
+          - java-11-openjdk-devel
+          - htop
+          - ncdu
+        state: present
+
+    - name: Add Jenkins repository
+      get_url:
+        url: https://pkg.jenkins.io/redhat-stable/jenkins.repo
+        dest: /etc/yum.repos.d/jenkins.repo
+
+    - name: Import Jenkins GPG key
+      rpm_key:
+        key: https://pkg.jenkins.io/redhat-stable/jenkins.io-2023.key
+        state: present
+
+    - name: Install Jenkins
+      yum:
+        name: jenkins
+        state: present
+
+    - name: Install Docker
+      yum:
+        name: docker
+        state: present
+
+    - name: Start and enable Docker
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add Jenkins user to docker group
+      user:
+        name: jenkins
+        groups: docker
+        append: yes
+
+    - name: Install Docker Compose
+      get_url:
+        url: "https://github.com/docker/compose/releases/download/{{ docker_compose_version }}/docker-compose-Linux-x86_64"
+        dest: /usr/local/bin/docker-compose
+        mode: '0755'
+
+    - name: Create symlink for docker-compose
+      file:
+        src: /usr/local/bin/docker-compose
+        dest: /usr/bin/docker-compose
+        state: link
+
+    - name: Install Trivy for security scanning
+      block:
+        - name: Download Trivy RPM
+          get_url:
+            url: https://github.com/aquasecurity/trivy/releases/download/v0.48.0/trivy_0.48.0_Linux-64bit.rpm
+            dest: /tmp/trivy.rpm
+
+        - name: Install Trivy
+          yum:
+            name: /tmp/trivy.rpm
+            state: present
+            disable_gpg_check: yes
+
+    - name: Install Maven
+      block:
+        - name: Download Maven
+          get_url:
+            url: https://dlcdn.apache.org/maven/maven-3/3.8.8/binaries/apache-maven-3.8.8-bin.tar.gz
+            dest: /tmp/maven.tar.gz
+
+        - name: Extract Maven
+          unarchive:
+            src: /tmp/maven.tar.gz
+            dest: /opt
+            remote_src: yes
+
+        - name: Create Maven symlink
+          file:
+            src: /opt/apache-maven-3.8.8
+            dest: /opt/maven
+            state: link
+
+        - name: Set Maven environment variables
+          copy:
+            dest: /etc/profile.d/maven.sh
+            content: |
+              export M2_HOME=/opt/maven
+              export PATH=${M2_HOME}/bin:${PATH}
+            mode: '0644'
+
+    - name: Install Ansible (for deployment from Jenkins)
+      yum:
+        name: ansible
+        state: present
+        enablerepo: epel
+
+    - name: Configure swap space (2GB)
+      block:
+        - name: Check if swap exists
+          stat:
+            path: /swapfile
+          register: swap_file
+
+        - name: Create swap file
+          command: dd if=/dev/zero of=/swapfile bs=1M count=2048
+          when: not swap_file.stat.exists
+
+        - name: Set swap file permissions
+          file:
+            path: /swapfile
+            mode: '0600'
+          when: not swap_file.stat.exists
+
+        - name: Make swap
+          command: mkswap /swapfile
+          when: not swap_file.stat.exists
+
+        - name: Enable swap
+          command: swapon /swapfile
+          when: not swap_file.stat.exists
+
+        - name: Add swap to fstab
+          lineinfile:
+            path: /etc/fstab
+            line: '/swapfile none swap sw 0 0'
+            state: present
+          when: not swap_file.stat.exists
+
+    - name: Start and enable Jenkins
+      systemd:
+        name: jenkins
+        state: started
+        enabled: yes
+
+    - name: Wait for Jenkins to start
+      wait_for:
+        port: 8080
+        delay: 10
+        timeout: 300
+
+    - name: Get Jenkins initial admin password
+      command: cat /var/lib/jenkins/secrets/initialAdminPassword
+      register: jenkins_password
+      ignore_errors: yes
+
+    - name: Display Jenkins information
+      debug:
+        msg:
+          - "========================================="
+          - "Jenkins Server Setup Complete!"
+          - "========================================="
+          - "Jenkins URL: http://{{ ansible_host }}:8080"
+          - "Initial Admin Password: {{ jenkins_password.stdout | default('Check /var/lib/jenkins/secrets/initialAdminPassword') }}"
+          - ""
+          - "Installed components:"
+          - "  - Jenkins"
+          - "  - Docker & Docker Compose"
+          - "  - Maven 3.8.8"
+          - "  - Trivy (security scanner)"
+          - "  - Ansible"
+          - "  - Java 11"
+          - ""
+          - "Next steps:"
+          - "1. Access Jenkins UI and complete setup wizard"
+          - "2. Install required plugins"
+          - "3. Configure credentials"
+          - "4. Create pipeline job"

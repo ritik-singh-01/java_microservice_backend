@@ -1,0 +1,312 @@
+---
+# Monitoring Server Setup Playbook
+# Installs Prometheus, Grafana, and Node Exporter
+
+- name: Setup Monitoring Server
+  hosts: monitoring
+  become: yes
+  gather_facts: yes
+
+  vars:
+    prometheus_version: "2.48.0"
+    node_exporter_version: "1.7.0"
+    grafana_version: "latest"
+
+  tasks:
+    - name: Display monitoring server information
+      debug:
+        msg:
+          - "Setting up Monitoring Server"
+          - "Host: {{ inventory_hostname }}"
+          - "IP: {{ ansible_host }}"
+
+    - name: Update system packages
+      yum:
+        name: '*'
+        state: latest
+        update_cache: yes
+      when: ansible_os_family == "RedHat"
+
+    - name: Install required packages
+      yum:
+        name:
+          - wget
+          - curl
+          - tar
+          - htop
+          - ncdu
+        state: present
+
+    # ========================================
+    # Install Prometheus
+    # ========================================
+    - name: Create prometheus user
+      user:
+        name: prometheus
+        shell: /bin/false
+        system: yes
+        create_home: no
+
+    - name: Create Prometheus directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: '0755'
+      loop:
+        - /etc/prometheus
+        - /var/lib/prometheus
+
+    - name: Download Prometheus
+      get_url:
+        url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}/prometheus-{{ prometheus_version }}.linux-amd64.tar.gz"
+        dest: /tmp/prometheus.tar.gz
+
+    - name: Extract Prometheus
+      unarchive:
+        src: /tmp/prometheus.tar.gz
+        dest: /tmp
+        remote_src: yes
+
+    - name: Copy Prometheus binaries
+      copy:
+        src: "/tmp/prometheus-{{ prometheus_version }}.linux-amd64/{{ item }}"
+        dest: /usr/local/bin/
+        mode: '0755'
+        remote_src: yes
+      loop:
+        - prometheus
+        - promtool
+
+    - name: Copy Prometheus config files
+      copy:
+        src: "/tmp/prometheus-{{ prometheus_version }}.linux-amd64/{{ item }}"
+        dest: /etc/prometheus/
+        owner: prometheus
+        group: prometheus
+        remote_src: yes
+      loop:
+        - consoles
+        - console_libraries
+
+    - name: Create Prometheus configuration
+      copy:
+        dest: /etc/prometheus/prometheus.yml
+        owner: prometheus
+        group: prometheus
+        content: |
+          global:
+            scrape_interval: 15s
+            evaluation_interval: 15s
+            external_labels:
+              cluster: 'designation-service'
+              environment: 'production'
+
+          scrape_configs:
+            # Prometheus itself
+            - job_name: 'prometheus'
+              static_configs:
+                - targets: ['localhost:9090']
+
+            # Node Exporter (monitoring server)
+            - job_name: 'node-exporter-monitoring'
+              static_configs:
+                - targets: ['localhost:9100']
+                  labels:
+                    instance: 'monitoring-server'
+
+            # Node Exporter (application server)
+            - job_name: 'node-exporter-app'
+              static_configs:
+                - targets: ['{{ hostvars["app-server"]["ansible_host"] }}:9100']
+                  labels:
+                    instance: 'app-server'
+
+            # Designation Service JMX Metrics
+            - job_name: 'designation-service'
+              static_configs:
+                - targets: ['{{ hostvars["app-server"]["ansible_host"] }}:5000']
+                  labels:
+                    application: 'designation-service-mongo'
+                    instance: 'app-server'
+
+            # Spring Boot Actuator
+            - job_name: 'spring-boot-actuator'
+              metrics_path: '/actuator/prometheus'
+              static_configs:
+                - targets: ['{{ hostvars["app-server"]["ansible_host"] }}:6003']
+                  labels:
+                    application: 'designation-service-mongo'
+
+    - name: Create Prometheus systemd service
+      copy:
+        dest: /etc/systemd/system/prometheus.service
+        content: |
+          [Unit]
+          Description=Prometheus
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=prometheus
+          Group=prometheus
+          Type=simple
+          ExecStart=/usr/local/bin/prometheus \
+            --config.file=/etc/prometheus/prometheus.yml \
+            --storage.tsdb.path=/var/lib/prometheus/ \
+            --web.console.templates=/etc/prometheus/consoles \
+            --web.console.libraries=/etc/prometheus/console_libraries \
+            --storage.tsdb.retention.time={{ prometheus_retention }}
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Start and enable Prometheus
+      systemd:
+        name: prometheus
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    # ========================================
+    # Install Node Exporter
+    # ========================================
+    - name: Create node_exporter user
+      user:
+        name: node_exporter
+        shell: /bin/false
+        system: yes
+        create_home: no
+
+    - name: Download Node Exporter
+      get_url:
+        url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz"
+        dest: /tmp/node_exporter.tar.gz
+
+    - name: Extract Node Exporter
+      unarchive:
+        src: /tmp/node_exporter.tar.gz
+        dest: /tmp
+        remote_src: yes
+
+    - name: Copy Node Exporter binary
+      copy:
+        src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Create Node Exporter systemd service
+      copy:
+        dest: /etc/systemd/system/node_exporter.service
+        content: |
+          [Unit]
+          Description=Node Exporter
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          User=node_exporter
+          Group=node_exporter
+          Type=simple
+          ExecStart=/usr/local/bin/node_exporter
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Start and enable Node Exporter
+      systemd:
+        name: node_exporter
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    # ========================================
+    # Install Grafana
+    # ========================================
+    - name: Add Grafana repository
+      copy:
+        dest: /etc/yum.repos.d/grafana.repo
+        content: |
+          [grafana]
+          name=grafana
+          baseurl=https://rpm.grafana.com
+          repo_gpgcheck=1
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://rpm.grafana.com/gpg.key
+          sslverify=1
+          sslcacert=/etc/pki/tls/certs/ca-bundle.crt
+
+    - name: Install Grafana
+      yum:
+        name: grafana
+        state: present
+
+    - name: Configure Grafana
+      lineinfile:
+        path: /etc/grafana/grafana.ini
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+      loop:
+        - { regexp: '^;admin_user', line: 'admin_user = {{ grafana_admin_user }}' }
+        - { regexp: '^;admin_password', line: 'admin_password = {{ grafana_admin_password }}' }
+
+    - name: Start and enable Grafana
+      systemd:
+        name: grafana-server
+        state: started
+        enabled: yes
+
+    - name: Wait for Grafana to start
+      wait_for:
+        port: 3000
+        delay: 5
+        timeout: 60
+
+    # ========================================
+    # Configure Firewall (if firewalld is running)
+    # ========================================
+    - name: Check if firewalld is running
+      systemd:
+        name: firewalld
+      register: firewalld_status
+      ignore_errors: yes
+
+    - name: Open firewall ports
+      firewalld:
+        port: "{{ item }}"
+        permanent: yes
+        state: enabled
+        immediate: yes
+      loop:
+        - 9090/tcp  # Prometheus
+        - 3000/tcp  # Grafana
+        - 9100/tcp  # Node Exporter
+      when: firewalld_status.status.ActiveState == "active"
+      ignore_errors: yes
+
+    - name: Display monitoring server information
+      debug:
+        msg:
+          - "========================================="
+          - "Monitoring Server Setup Complete!"
+          - "========================================="
+          - "Prometheus URL: http://{{ ansible_host }}:9090"
+          - "Grafana URL: http://{{ ansible_host }}:3000"
+          - "Node Exporter: http://{{ ansible_host }}:9100/metrics"
+          - ""
+          - "Grafana Default Credentials:"
+          - "  Username: {{ grafana_admin_user }}"
+          - "  Password: {{ grafana_admin_password }}"
+          - ""
+          - "Next steps:"
+          - "1. Access Grafana and change default password"
+          - "2. Add Prometheus as data source"
+          - "3. Import dashboards:"
+          - "   - JVM Metrics: 4701"
+          - "   - Spring Boot: 12900"
+          - "   - MongoDB: 2583"
+          - "   - Node Exporter: 1860"

@@ -1,0 +1,89 @@
+---
+# Application Deployment Playbook
+# Deploys designation-service-mongo to application server
+
+- name: Deploy Designation Service Application
+  hosts: application
+  become: yes
+  become_user: ec2-user
+  gather_facts: yes
+
+  vars:
+    app_version: "{{ version | default('latest') }}"
+
+  tasks:
+    - name: Display deployment information
+      debug:
+        msg:
+          - "========================================="
+          - "Deploying Designation Service"
+          - "========================================="
+          - "Host: {{ inventory_hostname }}"
+          - "IP: {{ ansible_host }}"
+          - "Version: {{ app_version }}"
+
+    - name: Pull latest code from repositories
+      git:
+        repo: "{{ item.repo }}"
+        dest: "{{ app_workspace }}/{{ item.name }}"
+        version: main
+        force: yes
+      loop:
+        - { name: 'common-data-mongo', repo: '{{ common_data_repo }}' }
+        - { name: 'common-util-mongo', repo: '{{ common_util_repo }}' }
+        - { name: 'UserManagement', repo: '{{ user_mgmt_repo }}' }
+
+    - name: Stop running services
+      community.docker.docker_compose:
+        project_src: "{{ app_workspace }}/UserManagement/designation-service-mongo"
+        files:
+          - docker-compose.aws.yml
+        state: absent
+      ignore_errors: yes
+
+    - name: Remove old Docker images (optional cleanup)
+      community.docker.docker_prune:
+        images: yes
+        images_filters:
+          dangling: false
+      when: cleanup | default(false) | bool
+
+    - name: Build and start services
+      community.docker.docker_compose:
+        project_src: "{{ app_workspace }}/UserManagement/designation-service-mongo"
+        files:
+          - docker-compose.aws.yml
+        build: yes
+        state: present
+        recreate: always
+
+    - name: Wait for services to be healthy
+      wait_for:
+        port: "{{ item }}"
+        host: localhost
+        delay: 10
+        timeout: 300
+      loop:
+        - 27017  # MongoDB
+        - 9092   # Kafka
+        - 6003   # Application
+
+    - name: Check application health
+      uri:
+        url: "http://localhost:6003/actuator/health"
+        method: GET
+        status_code: 200
+      register: health_check
+      retries: 10
+      delay: 10
+
+    - name: Display deployment status
+      debug:
+        msg:
+          - "========================================="
+          - "Deployment Successful!"
+          - "========================================="
+          - "Application URL: http://{{ ansible_host }}:6003"
+          - "Health Status: {{ health_check.json.status }}"
+          - "Swagger UI: http://{{ ansible_host }}:6003/swagger-ui.html"
+          - "Metrics: http://{{ ansible_host }}:5000/metrics"

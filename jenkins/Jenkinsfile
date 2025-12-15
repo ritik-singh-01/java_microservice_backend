@@ -1,0 +1,384 @@
+pipeline {
+    agent any
+
+    environment {
+        // Git repositories
+        COMMON_DATA_REPO = 'https://github.com/Software-Mathematics/common-data-mongo.git'
+        COMMON_UTIL_REPO = 'https://github.com/Software-Mathematics/common-util-mongo.git'
+        USER_MGMT_REPO = 'https://github.com/Software-Mathematics/UserManagement.git'
+
+        // Application server details
+        APP_SERVER_IP = credentials('app-server-ip')
+        APP_SERVER_USER = 'ec2-user'
+        SSH_KEY = credentials('app-server-ssh')
+
+        // Docker registry (optional - for private registry)
+        // DOCKER_REGISTRY = 'your-registry.com'
+        // DOCKER_CREDS = credentials('dockerhub-creds')
+
+        // Build configuration
+        MAVEN_OPTS = '-Xmx1024m -XX:MaxPermSize=256m'
+        WORKSPACE_DIR = '/opt/designation-service'
+    }
+
+    tools {
+        maven 'Maven-3.8'
+        jdk 'JDK-11'
+    }
+
+    stages {
+        stage('Cleanup Workspace') {
+            steps {
+                echo '========================================='
+                echo 'Stage 1: Cleaning Workspace'
+                echo '========================================='
+                cleanWs()
+            }
+        }
+
+        stage('Checkout Repositories') {
+            parallel {
+                stage('Checkout common-data-mongo') {
+                    steps {
+                        echo 'Cloning common-data-mongo...'
+                        dir('common-data-mongo') {
+                            git branch: 'main', url: "${COMMON_DATA_REPO}"
+                        }
+                    }
+                }
+                stage('Checkout common-util-mongo') {
+                    steps {
+                        echo 'Cloning common-util-mongo...'
+                        dir('common-util-mongo') {
+                            git branch: 'main', url: "${COMMON_UTIL_REPO}"
+                        }
+                    }
+                }
+                stage('Checkout UserManagement') {
+                    steps {
+                        echo 'Cloning UserManagement...'
+                        dir('UserManagement') {
+                            git branch: 'main', url: "${USER_MGMT_REPO}"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build commons-data-mongo') {
+            steps {
+                echo '========================================='
+                echo 'Stage 2: Building commons-data-mongo'
+                echo '========================================='
+                dir('common-data-mongo/commons-data-mongo') {
+                    sh '''
+                        mvn clean install -DskipTests
+                        echo "commons-data-mongo build completed"
+                    '''
+                }
+            }
+        }
+
+        stage('Build commons-util-mongo') {
+            steps {
+                echo '========================================='
+                echo 'Stage 3: Building commons-util-mongo'
+                echo '========================================='
+                dir('common-util-mongo/commons-util-mongo') {
+                    sh '''
+                        mvn clean install -DskipTests
+                        echo "commons-util-mongo build completed"
+                    '''
+                }
+            }
+        }
+
+        stage('Build designation-service-mongo') {
+            steps {
+                echo '========================================='
+                echo 'Stage 4: Building designation-service-mongo'
+                echo '========================================='
+                dir('UserManagement/designation-service-mongo') {
+                    sh '''
+                        mvn clean package -DskipTests
+                        echo "designation-service-mongo build completed"
+                        ls -lh target/designation-service-mongo-*.jar
+                    '''
+                }
+            }
+        }
+
+        stage('Run Tests') {
+            steps {
+                echo '========================================='
+                echo 'Stage 5: Running Tests'
+                echo '========================================='
+                dir('UserManagement/designation-service-mongo') {
+                    sh '''
+                        mvn test || true
+                    '''
+                }
+            }
+            post {
+                always {
+                    junit '**/target/surefire-reports/*.xml'
+                }
+            }
+        }
+
+        stage('Security Scan - Trivy') {
+            steps {
+                echo '========================================='
+                echo 'Stage 6: Security Scanning with Trivy'
+                echo '========================================='
+                script {
+                    // Scan filesystem
+                    sh '''
+                        echo "Scanning filesystem for vulnerabilities..."
+                        trivy fs --severity HIGH,CRITICAL --format table --output trivy-fs-report.txt UserManagement/designation-service-mongo/ || true
+                        cat trivy-fs-report.txt
+                    '''
+
+                    // Scan dependencies
+                    sh '''
+                        echo "Scanning Maven dependencies..."
+                        trivy fs --severity HIGH,CRITICAL --scanners vuln --format table --output trivy-deps-report.txt UserManagement/designation-service-mongo/pom.xml || true
+                        cat trivy-deps-report.txt
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'trivy-*-report.txt', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                echo '========================================='
+                echo 'Stage 7: Building Docker Image'
+                echo '========================================='
+                script {
+                    sh '''
+                        cd UserManagement/designation-service-mongo
+
+                        # Copy dependencies to build context root
+                        cp -r ../../common-data-mongo ../../../common-data-mongo || true
+                        cp -r ../../common-util-mongo ../../../common-util-mongo || true
+
+                        # Build Docker image
+                        docker build -t designation-service-mongo:${BUILD_NUMBER} \
+                                     -t designation-service-mongo:latest \
+                                     -f Dockerfile \
+                                     ../../..
+
+                        echo "Docker image built successfully"
+                        docker images | grep designation-service-mongo
+                    '''
+                }
+            }
+        }
+
+        stage('Scan Docker Image - Trivy') {
+            steps {
+                echo '========================================='
+                echo 'Stage 8: Scanning Docker Image'
+                echo '========================================='
+                sh '''
+                    echo "Scanning Docker image for vulnerabilities..."
+                    trivy image --severity HIGH,CRITICAL --format table --output trivy-image-report.txt designation-service-mongo:latest || true
+                    cat trivy-image-report.txt
+
+                    # Fail build if critical vulnerabilities found (optional)
+                    # trivy image --severity CRITICAL --exit-code 1 designation-service-mongo:latest
+                '''
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'trivy-image-report.txt', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Push to Registry') {
+            when {
+                expression { env.DOCKER_REGISTRY != null }
+            }
+            steps {
+                echo '========================================='
+                echo 'Stage 9: Pushing to Docker Registry'
+                echo '========================================='
+                script {
+                    sh '''
+                        docker tag designation-service-mongo:${BUILD_NUMBER} ${DOCKER_REGISTRY}/designation-service-mongo:${BUILD_NUMBER}
+                        docker tag designation-service-mongo:latest ${DOCKER_REGISTRY}/designation-service-mongo:latest
+
+                        echo "Pushing to registry..."
+                        docker push ${DOCKER_REGISTRY}/designation-service-mongo:${BUILD_NUMBER}
+                        docker push ${DOCKER_REGISTRY}/designation-service-mongo:latest
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Application Server') {
+            steps {
+                echo '========================================='
+                echo 'Stage 10: Deploying to Application Server'
+                echo '========================================='
+                script {
+                    sshagent(['app-server-ssh']) {
+                        sh '''
+                            # Copy docker-compose and configuration files
+                            scp -o StrictHostKeyChecking=no \
+                                UserManagement/designation-service-mongo/docker-compose.aws.yml \
+                                ${APP_SERVER_USER}@${APP_SERVER_IP}:/tmp/docker-compose.yml
+
+                            # Save Docker image and transfer
+                            docker save designation-service-mongo:latest | gzip > designation-service-mongo-latest.tar.gz
+                            scp -o StrictHostKeyChecking=no \
+                                designation-service-mongo-latest.tar.gz \
+                                ${APP_SERVER_USER}@${APP_SERVER_IP}:/tmp/
+
+                            # Deploy on application server
+                            ssh -o StrictHostKeyChecking=no ${APP_SERVER_USER}@${APP_SERVER_IP} << 'ENDSSH'
+                                set -e
+
+                                echo "Loading Docker image..."
+                                gunzip -c /tmp/designation-service-mongo-latest.tar.gz | docker load
+
+                                echo "Navigating to application directory..."
+                                cd ${WORKSPACE_DIR}/UserManagement/designation-service-mongo || {
+                                    echo "Directory not found. Creating structure..."
+                                    sudo mkdir -p ${WORKSPACE_DIR}
+                                    cd ${WORKSPACE_DIR}
+                                    git clone ${COMMON_DATA_REPO}
+                                    git clone ${COMMON_UTIL_REPO}
+                                    git clone ${USER_MGMT_REPO}
+                                    cd UserManagement/designation-service-mongo
+                                }
+
+                                echo "Pulling latest code..."
+                                git pull origin main || true
+
+                                echo "Copying docker-compose file..."
+                                cp /tmp/docker-compose.yml docker-compose.aws.yml
+
+                                echo "Stopping existing services..."
+                                docker-compose -f docker-compose.aws.yml down || true
+
+                                echo "Starting services..."
+                                docker-compose -f docker-compose.aws.yml up -d
+
+                                echo "Waiting for services to be healthy..."
+                                sleep 30
+
+                                echo "Checking service status..."
+                                docker-compose -f docker-compose.aws.yml ps
+
+                                echo "Cleaning up..."
+                                rm -f /tmp/designation-service-mongo-latest.tar.gz
+                                rm -f /tmp/docker-compose.yml
+ENDSSH
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Health Check') {
+            steps {
+                echo '========================================='
+                echo 'Stage 11: Performing Health Check'
+                echo '========================================='
+                script {
+                    sh '''
+                        echo "Waiting for application to start..."
+                        sleep 60
+
+                        echo "Checking application health..."
+                        for i in {1..10}; do
+                            if curl -f http://${APP_SERVER_IP}:6003/actuator/health; then
+                                echo "Application is healthy!"
+                                exit 0
+                            fi
+                            echo "Attempt $i failed, retrying in 10 seconds..."
+                            sleep 10
+                        done
+
+                        echo "Health check failed after 10 attempts"
+                        exit 1
+                    '''
+                }
+            }
+        }
+
+        stage('Smoke Tests') {
+            steps {
+                echo '========================================='
+                echo 'Stage 12: Running Smoke Tests'
+                echo '========================================='
+                script {
+                    sh '''
+                        echo "Testing API endpoints..."
+
+                        # Test health endpoint
+                        curl -f http://${APP_SERVER_IP}:6003/actuator/health
+
+                        # Test metrics endpoint
+                        curl -f http://${APP_SERVER_IP}:5000/metrics
+
+                        # Test Swagger UI
+                        curl -f http://${APP_SERVER_IP}:6003/swagger-ui.html
+
+                        echo "Smoke tests passed!"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo '========================================='
+            echo 'Pipeline completed successfully!'
+            echo '========================================='
+            echo "Application URL: http://${APP_SERVER_IP}:6003"
+            echo "Swagger UI: http://${APP_SERVER_IP}:6003/swagger-ui.html"
+            echo "Metrics: http://${APP_SERVER_IP}:5000/metrics"
+
+            // Send notification (configure email/Slack)
+            // emailext (
+            //     subject: "SUCCESS: Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]'",
+            //     body: """
+            //         Build successful!
+            //         Application URL: http://${APP_SERVER_IP}:6003
+            //         Build: ${env.BUILD_URL}
+            //     """,
+            //     to: 'devops-team@example.com'
+            // )
+        }
+
+        failure {
+            echo '========================================='
+            echo 'Pipeline failed!'
+            echo '========================================='
+
+            // Send failure notification
+            // emailext (
+            //     subject: "FAILURE: Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]'",
+            //     body: """
+            //         Build failed!
+            //         Check console output: ${env.BUILD_URL}console
+            //     """,
+            //     to: 'devops-team@example.com'
+            // )
+        }
+
+        always {
+            echo 'Cleaning up workspace...'
+            cleanWs()
+        }
+    }
+}

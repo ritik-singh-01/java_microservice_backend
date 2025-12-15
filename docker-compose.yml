@@ -1,0 +1,199 @@
+version: '3.8'
+
+services:
+  # Zookeeper - Required for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - designation-network
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Kafka - Confluent Kafka
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+      - "9094:9094"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+    networks:
+      - designation-network
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+  # MongoDB
+  mongodb:
+    image: mongo:6.0
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-admin123}
+    volumes:
+      - mongodb-data:/data/db
+      - mongodb-config:/data/configdb
+    networks:
+      - designation-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Designation Service Mongo
+  designation-service:
+    build:
+      context: c:\ADK Tools
+      dockerfile: UserManagement/designation-service-mongo/Dockerfile
+    container_name: designation-service-mongo
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    ports:
+      - "${SM_APP_PORT:-6003}:${SM_APP_PORT:-6003}"
+      - "5000:5000"  # Prometheus JMX exporter
+    environment:
+      # Application Port
+      SM_APP_PORT: ${SM_APP_PORT:-6003}
+
+      # Kafka Configuration
+      BOOTSTRAP_SERVER: kafka:29092
+
+      # Default Tenant MongoDB Configuration
+      DEFAULT_TENANT: ${DEFAULT_TENANT:-default}
+      DEFAULT_TENANT_URI: ${DEFAULT_TENANT_URI:-mongodb://admin:admin123@mongodb:27017/defaultdb?authSource=admin}
+      DEFAULT_TENANT_DB: ${DEFAULT_TENANT_DB:-defaultdb}
+
+      # Dayco Tenant
+      DAYCO_TENANT: ${DAYCO_TENANT:-dayco}
+      DAYCO_TENANT_URI: ${DAYCO_TENANT_URI:-mongodb://admin:admin123@mongodb:27017/daycodb?authSource=admin}
+      DAYCO_TENANT_DB: ${DAYCO_TENANT_DB:-daycodb}
+
+      # Medharva Tenant
+      MEDHARVA_TENANT: ${MEDHARVA_TENANT:-medharva}
+      MEDHARVA_TENANT_URI: ${MEDHARVA_TENANT_URI:-mongodb://admin:admin123@mongodb:27017/medharvadb?authSource=admin}
+      MEDHARVA_TENANT_DB: ${MEDHARVA_TENANT_DB:-medharvadb}
+
+      # MMU Tenant
+      MMU_TENANT: ${MMU_TENANT:-mmu}
+      MMU_TENANT_URI: ${MMU_TENANT_URI:-mongodb://admin:admin123@mongodb:27017/mmudb?authSource=admin}
+      MMU_TENANT_DB: ${MMU_TENANT_DB:-mmudb}
+
+      # Investment Tenant
+      INVESTMENT_TENANT: ${INVESTMENT_TENANT:-investment}
+      INVESTMENT_TENANT_URI: ${INVESTMENT_TENANT_URI:-mongodb://admin:admin123@mongodb:27017/investmentdb?authSource=admin}
+      INVESTMENT_TENANT_DB: ${INVESTMENT_TENANT_DB:-investmentdb}
+
+      # Jaina Tenant
+      JAINA_TENANT: ${JAINA_TENANT:-jaina}
+      JAINA_TENANT_URI: ${JAINA_TENANT_URI:-mongodb://admin:admin123@mongodb:27017/jainadb?authSource=admin}
+      JAINA_TENANT_DB: ${JAINA_TENANT_DB:-jainadb}
+
+      # Additional Tenants (1-5)
+      TENANT_1: ${TENANT_1:-tenant1}
+      TENANT_1_URI: ${TENANT_1_URI:-mongodb://admin:admin123@mongodb:27017/tenant1db?authSource=admin}
+      TENANT_1_DB: ${TENANT_1_DB:-tenant1db}
+
+      TENANT_2: ${TENANT_2:-tenant2}
+      TENANT_2_URI: ${TENANT_2_URI:-mongodb://admin:admin123@mongodb:27017/tenant2db?authSource=admin}
+      TENANT_2_DB: ${TENANT_2_DB:-tenant2db}
+
+      TENANT_3: ${TENANT_3:-tenant3}
+      TENANT_3_URI: ${TENANT_3_URI:-mongodb://admin:admin123@mongodb:27017/tenant3db?authSource=admin}
+      TENANT_3_DB: ${TENANT_3_DB:-tenant3db}
+
+      TENANT_4: ${TENANT_4:-tenant4}
+      TENANT_4_URI: ${TENANT_4_URI:-mongodb://admin:admin123@mongodb:27017/tenant4db?authSource=admin}
+      TENANT_4_DB: ${TENANT_4_DB:-tenant4db}
+
+      TENANT_5: ${TENANT_5:-tenant5}
+      TENANT_5_URI: ${TENANT_5_URI:-mongodb://admin:admin123@mongodb:27017/tenant5db?authSource=admin}
+      TENANT_5_DB: ${TENANT_5_DB:-tenant5db}
+
+      # Java Options for Production
+      JAVA_OPTS: ${JAVA_OPTS:--Xms512m -Xmx1024m -XX:+UseG1GC}
+
+    networks:
+      - designation-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${SM_APP_PORT:-6003}/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Kafka UI (Optional - for monitoring Kafka)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      - kafka
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - designation-network
+
+  # Mongo Express (Optional - for MongoDB GUI)
+  mongo-express:
+    image: mongo-express:latest
+    container_name: mongo-express
+    depends_on:
+      - mongodb
+    ports:
+      - "8081:8081"
+    environment:
+      ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_ROOT_USERNAME:-admin}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_ROOT_PASSWORD:-admin123}
+      ME_CONFIG_MONGODB_URL: mongodb://${MONGO_ROOT_USERNAME:-admin}:${MONGO_ROOT_PASSWORD:-admin123}@mongodb:27017/
+    networks:
+      - designation-network
+
+networks:
+  designation-network:
+    driver: bridge
+
+volumes:
+  mongodb-data:
+    driver: local
+  mongodb-config:
+    driver: local
+  kafka-data:
+    driver: local
